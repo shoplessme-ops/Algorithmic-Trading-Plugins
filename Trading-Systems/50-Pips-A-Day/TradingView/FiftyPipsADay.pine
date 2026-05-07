@@ -1,0 +1,425 @@
+// This Pine Script™ v6 indicator is subject to the terms of the Mozilla Public License 2.0
+// © 50 Pips A Day Forex Strategy - Based on Laurentiu Damir's Strategy
+
+//@version=6
+indicator("50 Pips A Day Strategy", shorttitle="50PAD", overlay=true, max_lines_count=500, max_labels_count=500, max_boxes_count=100)
+
+// ─────────────────────────────────────────────────────────────────────────────
+// INPUTS
+// ─────────────────────────────────────────────────────────────────────────────
+
+// Strategy Settings
+grpStrategy     = "Strategy Settings"
+emaLength       = input.int(200, "EMA Period", minval=50, maxval=500, group=grpStrategy)
+swingLookback   = input.int(5, "Swing Detection Lookback", minval=2, maxval=20, group=grpStrategy)
+minSwingPoints  = input.int(2, "Min Swing Points for S/R", minval=2, maxval=5, group=grpStrategy)
+bodyRatioMin    = input.float(0.60, "Signal Candle Min Body Ratio", minval=0.3, maxval=0.9, step=0.05, group=grpStrategy)
+sizeMultiplier  = input.float(1.5, "Signal Candle Size Multiplier", minval=1.0, maxval=3.0, step=0.1, group=grpStrategy)
+retestMinBars   = input.int(3, "Min Retest Bars", minval=2, maxval=10, group=grpStrategy)
+retestMaxBars   = input.int(30, "Max Retest Bars", minval=10, maxval=60, group=grpStrategy)
+minRiskReward   = input.float(2.0, "Min Risk:Reward Ratio", minval=1.0, maxval=5.0, step=0.5, group=grpStrategy)
+srLookback      = input.int(100, "S/R Detection Lookback", minval=30, maxval=300, group=grpStrategy)
+srTolerance     = input.float(0.001, "S/R Touch Tolerance", minval=0.0001, maxval=0.01, step=0.0001, group=grpStrategy)
+emaSlopeLen     = input.int(10, "EMA Slope Bars", minval=3, maxval=30, group=grpStrategy)
+
+// Display Settings
+grpDisplay      = "Display"
+showEMA         = input.bool(true, "Show 200 EMA", group=grpDisplay)
+showSRLines     = input.bool(true, "Show S/R Trendlines", group=grpDisplay)
+showSLTP        = input.bool(true, "Show SL/TP Levels", group=grpDisplay)
+showDashboard   = input.bool(true, "Show Dashboard", group=grpDisplay)
+showTrendBG     = input.bool(true, "Show Trend Background", group=grpDisplay)
+buyColor        = input.color(color.lime, "Buy Signal Color", group=grpDisplay)
+sellColor       = input.color(color.red, "Sell Signal Color", group=grpDisplay)
+slColor         = input.color(color.orange, "Stop Loss Color", group=grpDisplay)
+tpColor         = input.color(color.new(color.green, 30), "Take Profit Color", group=grpDisplay)
+emaColor        = input.color(color.new(color.blue, 20), "EMA Color", group=grpDisplay)
+
+// Alerts
+grpAlerts       = "Alerts"
+alertBuy        = input.bool(true, "Alert on Buy Signal", group=grpAlerts)
+alertSell       = input.bool(true, "Alert on Sell Signal", group=grpAlerts)
+
+// ─────────────────────────────────────────────────────────────────────────────
+// EMA CALCULATION
+// ─────────────────────────────────────────────────────────────────────────────
+
+ema200 = ta.ema(close, emaLength)
+plot(showEMA ? ema200 : na, "EMA 200", color=emaColor, linewidth=2)
+
+// ─────────────────────────────────────────────────────────────────────────────
+// TREND DETERMINATION
+// ─────────────────────────────────────────────────────────────────────────────
+
+// EMA slope over N bars
+emaSlope = ema200 - ema200[emaSlopeLen]
+
+// Trend direction: 1=up, -1=down, 0=none
+trendDir = close > ema200 and emaSlope > 0 ? 1 : close < ema200 and emaSlope < 0 ? -1 : 0
+
+// Background color for trend
+bgcolor(showTrendBG and trendDir == 1 ? color.new(color.green, 93) : showTrendBG and trendDir == -1 ? color.new(color.red, 93) : na, title="Trend Background")
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SWING DETECTION
+// ─────────────────────────────────────────────────────────────────────────────
+
+// Detect swing highs and lows
+isSwingHigh(idx, lb) =>
+    result = true
+    for i = 1 to lb
+        if high[idx - i] >= high[idx] or high[idx + i] >= high[idx]
+            result := false
+            break
+    result
+
+isSwingLow(idx, lb) =>
+    result = true
+    for i = 1 to lb
+        if low[idx - i] <= low[idx] or low[idx + i] <= low[idx]
+            result := false
+            break
+    result
+
+// Collect recent swing highs and lows (stored as arrays)
+var float[] swingHighPrices = array.new_float(0)
+var int[]   swingHighBars   = array.new_int(0)
+var float[] swingLowPrices  = array.new_float(0)
+var int[]   swingLowBars    = array.new_int(0)
+
+// Update swing arrays on each bar
+if barstate.isconfirmed
+    // Check for swing high at swingLookback bars ago
+    checkIdx = swingLookback
+    if bar_index > swingLookback * 2
+        if isSwingHigh(checkIdx, swingLookback)
+            array.push(swingHighPrices, high[checkIdx])
+            array.push(swingHighBars, bar_index - checkIdx)
+            // Keep only recent swings
+            if array.size(swingHighPrices) > srLookback
+                array.shift(swingHighPrices)
+                array.shift(swingHighBars)
+
+        if isSwingLow(checkIdx, swingLookback)
+            array.push(swingLowPrices, low[checkIdx])
+            array.push(swingLowBars, bar_index - checkIdx)
+            if array.size(swingLowPrices) > srLookback
+                array.shift(swingLowPrices)
+                array.shift(swingLowBars)
+
+// ─────────────────────────────────────────────────────────────────────────────
+// CANDLE ANALYSIS FUNCTIONS
+// ─────────────────────────────────────────────────────────────────────────────
+
+candleBody(idx) => math.abs(close[idx] - open[idx])
+candleRange(idx) => high[idx] - low[idx]
+isBullish(idx) => close[idx] > open[idx]
+isBearish(idx) => close[idx] < open[idx]
+
+avgCandleSize(idx, count) =>
+    sum = 0.0
+    for i = 1 to count
+        sum += candleRange(idx + i)
+    sum / count
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SIGNAL CANDLE VALIDATION
+// ─────────────────────────────────────────────────────────────────────────────
+
+isValidSignalCandle(direction) =>
+    body = candleBody(0)
+    rng = candleRange(0)
+    valid = false
+    if rng > 0
+        bodyRatio = body / rng
+        if bodyRatio >= bodyRatioMin
+            dirOk = (direction > 0 and isBullish(0)) or (direction < 0 and isBearish(0))
+            if dirOk
+                // Check close near high (bull) or low (bear)
+                wickOk = true
+                if direction > 0
+                    upperWick = high - close
+                    if upperWick > rng * 0.20
+                        wickOk := false
+                else
+                    lowerWick = close - low
+                    if lowerWick > rng * 0.20
+                        wickOk := false
+                if wickOk
+                    // Must be bigger than preceding 3 candles
+                    avg3 = avgCandleSize(0, 3)
+                    if avg3 > 0 and rng >= avg3 * sizeMultiplier
+                        allSmaller = true
+                        for i = 1 to 3
+                            if candleRange(i) >= rng
+                                allSmaller := false
+                                break
+                        if allSmaller
+                            valid := true
+    valid
+
+// ─────────────────────────────────────────────────────────────────────────────
+// S/R DETECTION AND RETEST LOGIC
+// ─────────────────────────────────────────────────────────────────────────────
+
+// Find the best S/R trendline
+findSRLevel(dir) =>
+    bestScore = 0.0
+    foundSR = false
+    srPriceStart = 0.0
+    srBarStart = 0
+    srPriceEnd = 0.0
+    srBarEnd = 0
+    srSlope = 0.0
+
+    tolerance = close * srTolerance
+
+    if dir == -1  // Downtrend - resistance from swing highs
+        cnt = array.size(swingHighPrices)
+        if cnt >= 2
+            for i = 0 to cnt - 2
+                for j = i + 1 to cnt - 1
+                    bi = array.get(swingHighBars, i)
+                    bj = array.get(swingHighBars, j)
+                    pi = array.get(swingHighPrices, i)
+                    pj = array.get(swingHighPrices, j)
+                    if bj != bi
+                        slope = (pj - pi) / (bj - bi)
+                        if slope > 0  // Must slope against trend (up)
+                            touches = 0
+                            for k = 0 to cnt - 1
+                                bk = array.get(swingHighBars, k)
+                                pk = array.get(swingHighPrices, k)
+                                expected = pi + slope * (bk - bi)
+                                if math.abs(pk - expected) <= tolerance
+                                    touches += 1
+                            if touches >= minSwingPoints
+                                score = touches * 10.0
+                                projected = pi + slope * (bar_index - bi)
+                                dist = math.abs(close - projected)
+                                if dist < tolerance * 5
+                                    score += 20.0
+                                if score > bestScore
+                                    bestScore := score
+                                    srPriceStart := pi
+                                    srBarStart := bi
+                                    srPriceEnd := pj
+                                    srBarEnd := bj
+                                    srSlope := slope
+                                    foundSR := true
+
+    else if dir == 1  // Uptrend - support from swing lows
+        cnt = array.size(swingLowPrices)
+        if cnt >= 2
+            for i = 0 to cnt - 2
+                for j = i + 1 to cnt - 1
+                    bi = array.get(swingLowBars, i)
+                    bj = array.get(swingLowBars, j)
+                    pi = array.get(swingLowPrices, i)
+                    pj = array.get(swingLowPrices, j)
+                    if bj != bi
+                        slope = (pj - pi) / (bj - bi)
+                        if slope < 0  // Must slope against trend (down)
+                            touches = 0
+                            for k = 0 to cnt - 1
+                                bk = array.get(swingLowBars, k)
+                                pk = array.get(swingLowPrices, k)
+                                expected = pi + slope * (bk - bi)
+                                if math.abs(pk - expected) <= tolerance
+                                    touches += 1
+                            if touches >= minSwingPoints
+                                score = touches * 10.0
+                                projected = pi + slope * (bar_index - bi)
+                                dist = math.abs(close - projected)
+                                if dist < tolerance * 5
+                                    score += 20.0
+                                if score > bestScore
+                                    bestScore := score
+                                    srPriceStart := pi
+                                    srBarStart := bi
+                                    srPriceEnd := pj
+                                    srBarEnd := bj
+                                    srSlope := slope
+                                    foundSR := true
+
+    [foundSR, srPriceStart, srBarStart, srPriceEnd, srBarEnd, srSlope]
+
+// Check retest
+checkRetest(dir, srPriceStart, srBarStart, srSlope) =>
+    tolerance = close * srTolerance * 2
+    retestFound = false
+    rstStart = 0
+
+    for lb = retestMinBars to retestMaxBars
+        checkBar = lb
+        projAtCheck = srPriceStart + srSlope * (bar_index - checkBar - srBarStart)
+        if dir == -1
+            if high[checkBar] >= projAtCheck - tolerance
+                rstStart := checkBar
+                retestFound := true
+                break
+        else
+            if low[checkBar] <= projAtCheck + tolerance
+                rstStart := checkBar
+                retestFound := true
+                break
+
+    // Verify retest has enough bars
+    if retestFound and rstStart < retestMinBars
+        retestFound := false
+
+    // Verify touch during retest
+    if retestFound
+        touched = false
+        for i = 0 to rstStart
+            projAtI = srPriceStart + srSlope * (bar_index - i - srBarStart)
+            if dir == -1
+                if math.abs(high[i] - projAtI) <= tolerance * 2
+                    touched := true
+            else
+                if math.abs(low[i] - projAtI) <= tolerance * 2
+                    touched := true
+        if not touched
+            retestFound := false
+
+    [retestFound, rstStart]
+
+// ─────────────────────────────────────────────────────────────────────────────
+// STOP LOSS CALCULATION
+// ─────────────────────────────────────────────────────────────────────────────
+
+calcSL(dir, retestStartIdx) =>
+    sl = 0.0
+    if dir == -1  // Sell - SL above retest high
+        sl := high[retestStartIdx]
+        for i = 0 to retestStartIdx
+            if high[i] > sl
+                sl := high[i]
+        sl += 10 * syminfo.mintick
+    else  // Buy - SL below retest low
+        sl := low[retestStartIdx]
+        for i = 0 to retestStartIdx
+            if low[i] < sl
+                sl := low[i]
+        sl -= 10 * syminfo.mintick
+    sl
+
+// ─────────────────────────────────────────────────────────────────────────────
+// MAIN SIGNAL DETECTION
+// ─────────────────────────────────────────────────────────────────────────────
+
+var int lastSignalBar = 0
+
+// Only process on confirmed bars to avoid repainting
+buySignal = false
+sellSignal = false
+signalSL = 0.0
+signalTP = 0.0
+
+if barstate.isconfirmed and trendDir != 0 and bar_index - lastSignalBar > 5
+    [foundSR, srPS, srBS, srPE, srBE, srSl] = findSRLevel(trendDir)
+
+    if foundSR
+        [retestOk, rstStart] = checkRetest(trendDir, srPS, srBS, srSl)
+
+        if retestOk
+            if isValidSignalCandle(trendDir)
+                sl = calcSL(trendDir, rstStart)
+                riskDist = math.abs(close - sl)
+                tp = trendDir > 0 ? close + riskDist * minRiskReward : close - riskDist * minRiskReward
+                reward = math.abs(tp - close)
+                risk = math.abs(sl - close)
+
+                if risk > 0 and reward / risk >= minRiskReward
+                    signalSL := sl
+                    signalTP := tp
+                    lastSignalBar := bar_index
+
+                    if trendDir > 0
+                        buySignal := true
+                    else
+                        sellSignal := true
+
+                    // Draw S/R trendline
+                    if showSRLines
+                        srLine = line.new(srBS, srPS, srBE, srPE, xloc=xloc.bar_index, extend=extend.right, color=trendDir > 0 ? color.blue : color.orange, style=line.style_dashed, width=2)
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PLOT SIGNALS
+// ─────────────────────────────────────────────────────────────────────────────
+
+// Buy signal arrow
+plotshape(buySignal, "Buy Signal", shape.triangleup, location.belowbar, buyColor, size=size.normal, text="BUY")
+
+// Sell signal arrow
+plotshape(sellSignal, "Sell Signal", shape.triangledown, location.abovebar, sellColor, size=size.normal, text="SELL")
+
+// Draw SL and TP levels
+if buySignal and showSLTP
+    label.new(bar_index, signalSL, "SL: " + str.tostring(signalSL, format.mintick), xloc=xloc.bar_index, yloc=yloc.price, color=slColor, textcolor=color.white, style=label.style_label_up, size=size.small)
+    label.new(bar_index, signalTP, "TP: " + str.tostring(signalTP, format.mintick), xloc=xloc.bar_index, yloc=yloc.price, color=tpColor, textcolor=color.white, style=label.style_label_up, size=size.small)
+    // SL line
+    line.new(bar_index, signalSL, bar_index + 20, signalSL, xloc=xloc.bar_index, color=slColor, style=line.style_dotted, width=1)
+    // TP line
+    line.new(bar_index, signalTP, bar_index + 20, signalTP, xloc=xloc.bar_index, color=tpColor, style=line.style_dotted, width=1)
+    // Entry line
+    line.new(bar_index, close, bar_index + 20, close, xloc=xloc.bar_index, color=buyColor, style=line.style_solid, width=1)
+
+if sellSignal and showSLTP
+    label.new(bar_index, signalSL, "SL: " + str.tostring(signalSL, format.mintick), xloc=xloc.bar_index, yloc=yloc.price, color=slColor, textcolor=color.white, style=label.style_label_down, size=size.small)
+    label.new(bar_index, signalTP, "TP: " + str.tostring(signalTP, format.mintick), xloc=xloc.bar_index, yloc=yloc.price, color=tpColor, textcolor=color.white, style=label.style_label_down, size=size.small)
+    line.new(bar_index, signalSL, bar_index + 20, signalSL, xloc=xloc.bar_index, color=slColor, style=line.style_dotted, width=1)
+    line.new(bar_index, signalTP, bar_index + 20, signalTP, xloc=xloc.bar_index, color=tpColor, style=line.style_dotted, width=1)
+    line.new(bar_index, close, bar_index + 20, close, xloc=xloc.bar_index, color=sellColor, style=line.style_solid, width=1)
+
+// ─────────────────────────────────────────────────────────────────────────────
+// DASHBOARD
+// ─────────────────────────────────────────────────────────────────────────────
+
+if showDashboard and barstate.islast
+    var table dash = table.new(position.top_right, 2, 8, bgcolor=color.new(color.black, 20), border_width=1, border_color=color.gray)
+
+    table.cell(dash, 0, 0, "50 Pips A Day", text_color=color.new(color.blue, 0), text_size=size.normal, text_halign=text.align_center)
+    table.merge_cells(dash, 0, 0, 1, 0)
+
+    trendText = trendDir == 1 ? "UPTREND" : trendDir == -1 ? "DOWNTREND" : "NO TREND"
+    trendClr = trendDir == 1 ? color.lime : trendDir == -1 ? color.red : color.gray
+    table.cell(dash, 0, 1, "Trend", text_color=color.silver, text_size=size.small)
+    table.cell(dash, 1, 1, trendText, text_color=trendClr, text_size=size.small)
+
+    table.cell(dash, 0, 2, "Price", text_color=color.silver, text_size=size.small)
+    table.cell(dash, 1, 2, str.tostring(close, format.mintick), text_color=color.white, text_size=size.small)
+
+    table.cell(dash, 0, 3, "EMA 200", text_color=color.silver, text_size=size.small)
+    table.cell(dash, 1, 3, str.tostring(ema200, format.mintick), text_color=emaColor, text_size=size.small)
+
+    emaDistPct = (close - ema200) / ema200 * 100
+    table.cell(dash, 0, 4, "EMA Dist", text_color=color.silver, text_size=size.small)
+    table.cell(dash, 1, 4, str.tostring(emaDistPct, "#.##") + "%", text_color=emaDistPct > 0 ? color.lime : color.red, text_size=size.small)
+
+    slopeDir = emaSlope > 0 ? "UP" : emaSlope < 0 ? "DOWN" : "FLAT"
+    slopeClr = emaSlope > 0 ? color.lime : emaSlope < 0 ? color.red : color.gray
+    table.cell(dash, 0, 5, "EMA Slope", text_color=color.silver, text_size=size.small)
+    table.cell(dash, 1, 5, slopeDir, text_color=slopeClr, text_size=size.small)
+
+    table.cell(dash, 0, 6, "Min R:R", text_color=color.silver, text_size=size.small)
+    table.cell(dash, 1, 6, "1:" + str.tostring(minRiskReward, "#.#"), text_color=color.white, text_size=size.small)
+
+    lastSig = buySignal ? "BUY" : sellSignal ? "SELL" : "Scanning..."
+    lastSigClr = buySignal ? color.lime : sellSignal ? color.red : color.yellow
+    table.cell(dash, 0, 7, "Signal", text_color=color.silver, text_size=size.small)
+    table.cell(dash, 1, 7, lastSig, text_color=lastSigClr, text_size=size.small)
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ALERTS
+// ─────────────────────────────────────────────────────────────────────────────
+
+if alertBuy and buySignal
+    alert("50PAD BUY Signal | " + syminfo.tickerid + " | Entry: " + str.tostring(close, format.mintick) + " | SL: " + str.tostring(signalSL, format.mintick) + " | TP: " + str.tostring(signalTP, format.mintick), alert.freq_once_per_bar_close)
+
+if alertSell and sellSignal
+    alert("50PAD SELL Signal | " + syminfo.tickerid + " | Entry: " + str.tostring(close, format.mintick) + " | SL: " + str.tostring(signalSL, format.mintick) + " | TP: " + str.tostring(signalTP, format.mintick), alert.freq_once_per_bar_close)
+
+// ─────────────────────────────────────────────────────────────────────────────
+// END
+// ─────────────────────────────────────────────────────────────────────────────
