@@ -10,7 +10,6 @@
 #property copyright   "BankScalpingEA"
 #property link        ""
 #property version     "1.00"
-#property strict
 #property description "Signal Executor EA - Reads and executes signals from a custom indicator."
 #property description "The EA does NOT generate its own trading logic."
 #property description "It follows indicator signals exactly as provided."
@@ -313,8 +312,8 @@ bool IsValidSignal(double value)
   {
    if(InpSignalMode == SIGNAL_MODE_ARROW)
      {
-      // Arrow mode: signal is valid if NOT EMPTY_VALUE and NOT zero
-      return (value != EMPTY_VALUE && value != 0.0 && !MathIsValidNumber(value) == false);
+      // Arrow mode: signal is valid if NOT EMPTY_VALUE, NOT zero, and is a valid number
+      return (value != EMPTY_VALUE && value != 0.0 && MathIsValidNumber(value));
      }
    else
      {
@@ -646,8 +645,6 @@ bool ExecuteTrade(ENUM_ORDER_TYPE type, double entryPrice, double sl, double tp,
          else
             pendingType = ORDER_TYPE_SELL_LIMIT;
         }
-
-      datetime expiration = TimeCurrent() + PeriodSeconds(InpIndicatorTimeframe) * 5;
 
       bool result = g_trade.OrderOpen(_Symbol, pendingType, lots,
                                        0, entryPrice, sl, tp,
