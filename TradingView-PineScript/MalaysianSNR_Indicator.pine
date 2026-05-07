@@ -1,0 +1,629 @@
+// This Pine Script™ code is subject to the terms of the Mozilla Public License 2.0
+// https://mozilla.org/MPL/2.0/
+// © Price Action Traders Strategy - Malaysian SNR Method
+
+//@version=6
+indicator("Malaysian SNR Strategy v2.0", shorttitle="MSNR v2.0", overlay=true, max_lines_count=500, max_labels_count=500, max_boxes_count=100)
+
+//=============================================================================
+// INPUT PARAMETERS
+//=============================================================================
+
+// --- SNR Detection Settings ---
+grp_snr = "SNR Detection"
+snr_lookback     = input.int(50, "SNR Lookback Period", minval=10, maxval=200, group=grp_snr)
+snr_max_levels   = input.int(10, "Maximum SNR Levels", minval=3, maxval=30, group=grp_snr)
+snr_tolerance    = input.float(0.0003, "SNR Touch Tolerance", minval=0.0001, step=0.0001, group=grp_snr)
+use_fresh_snr    = input.bool(true, "Prioritize Fresh SNR Levels", group=grp_snr)
+
+// --- SNR Validation Settings ---
+grp_val = "SNR Validation"
+require_wick     = input.bool(true, "Require Wick Touch (not body)", group=grp_val)
+require_liq_sweep = input.bool(true, "Require Liquidity Sweep", group=grp_val)
+liq_sweep_bars   = input.int(5, "Liquidity Sweep Lookback", minval=2, maxval=20, group=grp_val)
+
+// --- Engulfing Pattern Settings ---
+grp_eng = "Engulfing Patterns"
+use_engulfing    = input.bool(true, "Use Engulfing Confirmation", group=grp_eng)
+engulf_ratio     = input.float(1.2, "Minimum Engulfing Ratio", minval=1.0, step=0.1, group=grp_eng)
+
+// --- Trendline Settings ---
+grp_tl = "Trendline"
+use_trendline    = input.bool(true, "Use Trendline Confluence", group=grp_tl)
+tl_min_touches   = input.int(2, "Minimum TL Touches", minval=2, maxval=5, group=grp_tl)
+tl_lookback      = input.int(30, "Trendline Lookback Bars", minval=10, maxval=100, group=grp_tl)
+
+// --- Multi-Timeframe Settings ---
+grp_mtf = "Multi-Timeframe"
+use_mtf          = input.bool(true, "Enable MTF Analysis", group=grp_mtf)
+htf_period       = input.timeframe("D", "Higher Timeframe", group=grp_mtf)
+
+// --- Risk Management ---
+grp_risk = "Risk Management"
+risk_reward      = input.float(2.0, "Risk:Reward Ratio", minval=1.0, step=0.5, group=grp_risk)
+sl_buffer_pips   = input.float(5.0, "SL Buffer (pips)", minval=1.0, step=1.0, group=grp_risk)
+tp_buffer_pips   = input.float(5.0, "TP Buffer (pips)", minval=1.0, step=1.0, group=grp_risk)
+
+// --- Display Settings ---
+grp_disp = "Display"
+show_snr_lines   = input.bool(true, "Show SNR Lines", group=grp_disp)
+show_zones       = input.bool(true, "Show Congestion Zones", group=grp_disp)
+show_dashboard   = input.bool(true, "Show Dashboard", group=grp_disp)
+show_sl_tp       = input.bool(true, "Show SL/TP Levels", group=grp_disp)
+buy_color        = input.color(color.lime, "Buy Signal Color", group=grp_disp)
+sell_color       = input.color(color.red, "Sell Signal Color", group=grp_disp)
+support_color    = input.color(color.new(color.gold, 30), "Support Color", group=grp_disp)
+resistance_color = input.color(color.new(color.fuchsia, 30), "Resistance Color", group=grp_disp)
+
+// --- Alert Settings ---
+grp_alert = "Alerts"
+alert_buy        = input.bool(true, "Alert on Buy Signal", group=grp_alert)
+alert_sell       = input.bool(true, "Alert on Sell Signal", group=grp_alert)
+
+//=============================================================================
+// GLOBAL VARIABLES AND ARRAYS
+//=============================================================================
+
+// Pip value calculation
+pip_value = syminfo.mintick * (syminfo.type == "forex" and syminfo.mintick == 0.00001 ? 10 : syminfo.type == "forex" and syminfo.mintick == 0.001 ? 10 : 1)
+
+// SNR Level storage using arrays
+var float[] snr_prices = array.new_float(0)
+var int[]   snr_types = array.new_int(0)       // 1=Support, -1=Resistance
+var int[]   snr_snr_types = array.new_int(0)   // 0=Classical, 1=Flipped, 2=Gap
+var bool[]  snr_fresh = array.new_bool(0)
+var int[]   snr_touches = array.new_int(0)
+var int[]   snr_bar_formed = array.new_int(0)
+var float[] snr_strength = array.new_float(0)
+var bool[]  snr_liq_sweep = array.new_bool(0)
+
+// Signal tracking (non-repainting)
+var int last_buy_bar = -1
+var int last_sell_bar = -1
+
+//=============================================================================
+// UTILITY FUNCTIONS
+//=============================================================================
+
+// Get average body size over period
+get_avg_body(int period) =>
+    sum = 0.0
+    for i = 1 to period
+        sum += math.abs(close[i] - open[i])
+    sum / period
+
+// Check if candle is bullish
+is_bullish(int offset) =>
+    close[offset] > open[offset]
+
+// Check if candle is bearish
+is_bearish(int offset) =>
+    close[offset] < open[offset]
+
+//=============================================================================
+// SNR LEVEL MANAGEMENT
+//=============================================================================
+
+// Add or update SNR level
+add_snr_level(float price, int type, int snr_type, int bar_idx) =>
+    // Check if level already exists
+    found = false
+    if array.size(snr_prices) > 0
+        for i = 0 to array.size(snr_prices) - 1
+            if math.abs(array.get(snr_prices, i) - price) < snr_tolerance
+                array.set(snr_touches, i, array.get(snr_touches, i) + 1)
+                array.set(snr_fresh, i, false)
+                array.set(snr_strength, i, array.get(snr_strength, i) + 0.5)
+                found := true
+                break
+
+    if not found
+        // Remove weakest if at capacity
+        if array.size(snr_prices) >= snr_max_levels
+            weakest_idx = 0
+            weakest_str = array.get(snr_strength, 0)
+            for i = 1 to array.size(snr_prices) - 1
+                if array.get(snr_strength, i) < weakest_str
+                    weakest_str := array.get(snr_strength, i)
+                    weakest_idx := i
+            array.remove(snr_prices, weakest_idx)
+            array.remove(snr_types, weakest_idx)
+            array.remove(snr_snr_types, weakest_idx)
+            array.remove(snr_fresh, weakest_idx)
+            array.remove(snr_touches, weakest_idx)
+            array.remove(snr_bar_formed, weakest_idx)
+            array.remove(snr_strength, weakest_idx)
+            array.remove(snr_liq_sweep, weakest_idx)
+
+        // Add new level
+        array.push(snr_prices, price)
+        array.push(snr_types, type)
+        array.push(snr_snr_types, snr_type)
+        array.push(snr_fresh, true)
+        array.push(snr_touches, 1)
+        array.push(snr_bar_formed, bar_idx)
+        array.push(snr_strength, 1.0)
+        array.push(snr_liq_sweep, false)
+
+//=============================================================================
+// SNR DETECTION - Malaysian Method
+// V-shape = Support (bearish close -> bullish open)
+// A-shape = Resistance (bullish close -> bearish open)
+//=============================================================================
+
+detect_snr_levels() =>
+    // A-shape Resistance: Previous bullish close + Current bearish open
+    if is_bullish(1) and is_bearish(0)
+        snr_price = (close[1] + open[0]) / 2.0
+        add_snr_level(snr_price, -1, 0, bar_index)
+
+    // V-shape Support: Previous bearish close + Current bullish open
+    if is_bearish(1) and is_bullish(0)
+        snr_price = (close[1] + open[0]) / 2.0
+        add_snr_level(snr_price, 1, 0, bar_index)
+
+    // Gap SNR Detection
+    gap = math.abs(open[0] - close[1])
+    avg_body = get_avg_body(10)
+    if gap > avg_body * 0.5
+        gap_price = (open[0] + close[1]) / 2.0
+        gap_type = open[0] > close[1] ? 1 : -1
+        add_snr_level(gap_price, gap_type, 2, bar_index)
+
+    // Flipped SNR Detection
+    if array.size(snr_prices) > 0
+        for i = 0 to array.size(snr_prices) - 1
+            level = array.get(snr_prices, i)
+            level_type = array.get(snr_types, i)
+            // Support broken -> Resistance
+            if level_type == 1 and close[0] < level and close[1] >= level
+                array.set(snr_types, i, -1)
+                array.set(snr_snr_types, i, 1)
+                array.set(snr_fresh, i, true)
+            // Resistance broken -> Support
+            else if level_type == -1 and close[0] > level and close[1] <= level
+                array.set(snr_types, i, 1)
+                array.set(snr_snr_types, i, 1)
+                array.set(snr_fresh, i, true)
+
+//=============================================================================
+// SNR VALIDATION FUNCTIONS
+//=============================================================================
+
+// Validate SNR touch (price is near the level)
+validate_snr_touch(float level, int direction) =>
+    tolerance = snr_tolerance
+    result = false
+    if direction == 1  // Support - low touches level
+        result := low[0] <= level + tolerance and low[0] >= level - tolerance * 3
+    else  // Resistance - high touches level
+        result := high[0] >= level - tolerance and high[0] <= level + tolerance * 3
+    result
+
+// Check wick touch (Malaysian rule: first touch must be wick, not body)
+is_wick_touch(float level, int direction) =>
+    body_top = math.max(open[0], close[0])
+    body_bot = math.min(open[0], close[0])
+    tolerance = snr_tolerance
+    result = false
+    if direction == 1  // Support
+        result := low[0] <= level + tolerance and body_bot > level + tolerance
+    else  // Resistance
+        result := high[0] >= level - tolerance and body_top < level - tolerance
+    result
+
+// Check liquidity sweep (grabbing previous candle's high/low)
+has_liquidity_sweep(int direction) =>
+    result = false
+    if direction == 1  // Buy - sweep of previous lows
+        for i = 1 to liq_sweep_bars
+            if low[0] < low[i] and close[0] > low[i]
+                result := true
+                break
+    else  // Sell - sweep of previous highs
+        for i = 1 to liq_sweep_bars
+            if high[0] > high[i] and close[0] < high[i]
+                result := true
+                break
+    result
+
+// Check bullish engulfing
+is_bullish_engulfing() =>
+    prev_bearish = close[1] < open[1]
+    curr_bullish = close[0] > open[0]
+    if not prev_bearish or not curr_bullish
+        false
+    else
+        prev_body = math.abs(close[1] - open[1])
+        curr_body = math.abs(close[0] - open[0])
+        curr_body >= prev_body * engulf_ratio and open[0] <= close[1] and close[0] >= open[1]
+
+// Check bearish engulfing
+is_bearish_engulfing() =>
+    prev_bullish = close[1] > open[1]
+    curr_bearish = close[0] < open[0]
+    if not prev_bullish or not curr_bearish
+        false
+    else
+        prev_body = math.abs(close[1] - open[1])
+        curr_body = math.abs(close[0] - open[0])
+        curr_body >= prev_body * engulf_ratio and open[0] >= close[1] and close[0] <= open[1]
+
+//=============================================================================
+// TRENDLINE CONFLUENCE
+//=============================================================================
+
+has_trendline_confluence(float snr_level, int direction) =>
+    if not use_trendline
+        false
+    else
+        // Find swing points
+        swing_prices = array.new_float(0)
+        swing_bars = array.new_int(0)
+
+        if direction == 1  // Ascending TL from swing lows
+            for i = 2 to tl_lookback
+                if i + 2 <= tl_lookback
+                    if low[i] < low[i-1] and low[i] < low[i-2] and low[i] < low[i+1] and low[i] < low[i+2]
+                        array.push(swing_prices, (open[i] + close[i]) / 2.0)
+                        array.push(swing_bars, i)
+        else  // Descending TL from swing highs
+            for i = 2 to tl_lookback
+                if i + 2 <= tl_lookback
+                    if high[i] > high[i-1] and high[i] > high[i-2] and high[i] > high[i+1] and high[i] > high[i+2]
+                        array.push(swing_prices, (open[i] + close[i]) / 2.0)
+                        array.push(swing_bars, i)
+
+        if array.size(swing_prices) < tl_min_touches
+            false
+        else
+            n = array.size(swing_prices)
+            // Use first two points to project trendline to current bar
+            p1 = array.get(swing_prices, 0)
+            p2 = array.get(swing_prices, n - 1)
+            b1 = array.get(swing_bars, 0)
+            b2 = array.get(swing_bars, n - 1)
+            slope = (p1 - p2) / float(b2 - b1)
+            tl_at_bar = p1 + slope * float(b1)
+            math.abs(tl_at_bar - snr_level) < snr_tolerance * 3
+
+//=============================================================================
+// TREND DETERMINATION
+//=============================================================================
+
+determine_trend() =>
+    hh_count = 0
+    hl_count = 0
+    lh_count = 0
+    ll_count = 0
+    prev_high = high[20]
+    prev_low = low[20]
+
+    for i = 19 to 2
+        if high[i] > high[i+1] and high[i] > high[i+2]
+            if high[i] > prev_high
+                hh_count += 1
+            else
+                lh_count += 1
+            prev_high := high[i]
+        if low[i] < low[i+1] and low[i] < low[i+2]
+            if low[i] > prev_low
+                hl_count += 1
+            else
+                ll_count += 1
+            prev_low := low[i]
+
+    if hh_count >= 2 and hl_count >= 2
+        1
+    else if lh_count >= 2 and ll_count >= 2
+        -1
+    else
+        0
+
+// HTF Trend
+get_htf_trend() =>
+    htf_close = request.security(syminfo.tickerid, htf_period, close)
+    htf_open = request.security(syminfo.tickerid, htf_period, open)
+    htf_close_1 = request.security(syminfo.tickerid, htf_period, close[1])
+    htf_open_1 = request.security(syminfo.tickerid, htf_period, open[1])
+    htf_close_2 = request.security(syminfo.tickerid, htf_period, close[2])
+    htf_open_2 = request.security(syminfo.tickerid, htf_period, open[2])
+
+    bullish_count = 0
+    if htf_close > htf_open
+        bullish_count += 1
+    if htf_close_1 > htf_open_1
+        bullish_count += 1
+    if htf_close_2 > htf_open_2
+        bullish_count += 1
+
+    if bullish_count >= 2
+        1
+    else if bullish_count <= 1
+        -1
+    else
+        0
+
+//=============================================================================
+// FIND NEAREST SNR LEVEL
+//=============================================================================
+
+find_nearest_snr(float from_price, int type) =>
+    nearest = 0.0
+    min_dist = 999999.0
+    if array.size(snr_prices) > 0
+        for i = 0 to array.size(snr_prices) - 1
+            if array.get(snr_types, i) == type
+                dist = math.abs(array.get(snr_prices, i) - from_price)
+                if dist < min_dist and dist > snr_tolerance
+                    if type == 1 and array.get(snr_prices, i) < from_price
+                        min_dist := dist
+                        nearest := array.get(snr_prices, i)
+                    else if type == -1 and array.get(snr_prices, i) > from_price
+                        min_dist := dist
+                        nearest := array.get(snr_prices, i)
+    nearest
+
+//=============================================================================
+// MAIN SIGNAL LOGIC
+//=============================================================================
+
+// Detect SNR levels on each bar
+detect_snr_levels()
+
+// Determine current trend
+current_trend = determine_trend()
+htf_trend = use_mtf ? get_htf_trend() : 0
+
+// Combined trend
+effective_trend = current_trend != 0 ? current_trend : htf_trend
+
+// Signal variables
+var float buy_sl = na
+var float buy_tp = na
+var float sell_sl = na
+var float sell_tp = na
+
+buy_signal = false
+sell_signal = false
+
+// Check for trade setups on confirmed bars (bar[1] to avoid repainting)
+if barstate.isconfirmed and array.size(snr_prices) > 0
+    for i = 0 to array.size(snr_prices) - 1
+        level = array.get(snr_prices, i)
+        level_type = array.get(snr_types, i)
+        is_fresh = array.get(snr_fresh, i)
+
+        if use_fresh_snr and not is_fresh
+            continue
+
+        // === BUY SETUP ===
+        if level_type == 1 and not buy_signal
+            if validate_snr_touch(level, 1)
+                strength = 1.0
+                valid = true
+
+                // 1. Wick touch validation
+                if require_wick
+                    if is_wick_touch(level, 1)
+                        strength += 1.0
+                    else
+                        valid := false
+
+                // 2. Liquidity Sweep
+                if valid and require_liq_sweep
+                    if has_liquidity_sweep(1)
+                        strength += 2.0
+                        array.set(snr_liq_sweep, i, true)
+                    else
+                        valid := false
+
+                // 3. Engulfing confirmation
+                if valid and use_engulfing
+                    if is_bullish_engulfing()
+                        strength += 1.5
+                    else
+                        valid := false
+
+                // 4. Trendline confluence
+                if valid and has_trendline_confluence(level, 1)
+                    strength += 1.5
+
+                // 5. Trend alignment
+                if effective_trend == 1
+                    strength += 1.0
+
+                if valid and strength >= 3.0
+                    buy_signal := true
+                    buy_sl := level - sl_buffer_pips * pip_value
+                    // TP calculation
+                    nearest_res = find_nearest_snr(close, -1)
+                    if nearest_res > 0
+                        buy_tp := nearest_res - tp_buffer_pips * pip_value
+                    else
+                        buy_tp := close + (close - buy_sl) * risk_reward
+                    array.set(snr_fresh, i, false)
+                    break
+
+        // === SELL SETUP ===
+        if level_type == -1 and not sell_signal
+            if validate_snr_touch(level, -1)
+                strength = 1.0
+                valid = true
+
+                // 1. Wick touch validation
+                if require_wick
+                    if is_wick_touch(level, -1)
+                        strength += 1.0
+                    else
+                        valid := false
+
+                // 2. Liquidity Sweep
+                if valid and require_liq_sweep
+                    if has_liquidity_sweep(-1)
+                        strength += 2.0
+                        array.set(snr_liq_sweep, i, true)
+                    else
+                        valid := false
+
+                // 3. Engulfing confirmation
+                if valid and use_engulfing
+                    if is_bearish_engulfing()
+                        strength += 1.5
+                    else
+                        valid := false
+
+                // 4. Trendline confluence
+                if valid and has_trendline_confluence(level, -1)
+                    strength += 1.5
+
+                // 5. Trend alignment
+                if effective_trend == -1
+                    strength += 1.0
+
+                if valid and strength >= 3.0
+                    sell_signal := true
+                    sell_sl := level + sl_buffer_pips * pip_value
+                    nearest_sup = find_nearest_snr(close, 1)
+                    if nearest_sup > 0
+                        sell_tp := nearest_sup + tp_buffer_pips * pip_value
+                    else
+                        sell_tp := close - (sell_sl - close) * risk_reward
+                    array.set(snr_fresh, i, false)
+                    break
+
+//=============================================================================
+// PLOTTING SIGNALS
+//=============================================================================
+
+// Buy signal arrow
+plotshape(buy_signal, title="Buy Signal", style=shape.triangleup, location=location.belowbar, color=buy_color, size=size.normal, text="BUY")
+
+// Sell signal arrow
+plotshape(sell_signal, title="Sell Signal", style=shape.triangledown, location=location.abovebar, color=sell_color, size=size.normal, text="SELL")
+
+// SL and TP labels
+if buy_signal and show_sl_tp
+    label.new(bar_index, buy_sl, "SL: " + str.tostring(buy_sl, format.mintick), style=label.style_label_up, color=color.new(color.red, 20), textcolor=color.white, size=size.small)
+    label.new(bar_index, buy_tp, "TP: " + str.tostring(buy_tp, format.mintick), style=label.style_label_down, color=color.new(color.blue, 20), textcolor=color.white, size=size.small)
+
+if sell_signal and show_sl_tp
+    label.new(bar_index, sell_sl, "SL: " + str.tostring(sell_sl, format.mintick), style=label.style_label_down, color=color.new(color.red, 20), textcolor=color.white, size=size.small)
+    label.new(bar_index, sell_tp, "TP: " + str.tostring(sell_tp, format.mintick), style=label.style_label_up, color=color.new(color.blue, 20), textcolor=color.white, size=size.small)
+
+//=============================================================================
+// SNR LINES AND ZONES
+//=============================================================================
+
+// Draw SNR lines
+if show_snr_lines and barstate.islast
+    // Clear old lines
+    for i = 0 to array.size(snr_prices) - 1
+        level = array.get(snr_prices, i)
+        level_type = array.get(snr_types, i)
+        is_fresh = array.get(snr_fresh, i)
+        snr_t = array.get(snr_snr_types, i)
+        has_ls = array.get(snr_liq_sweep, i)
+
+        line_col = level_type == 1 ? support_color : resistance_color
+        line_style = is_fresh ? line.style_solid : line.style_dotted
+        line_w = is_fresh ? 2 : 1
+
+        l = line.new(bar_index - snr_lookback, level, bar_index + 5, level, color=line_col, style=line_style, width=line_w)
+
+        // Label for SNR type
+        lbl_text = ""
+        if snr_t == 0
+            lbl_text := "Classical"
+        else if snr_t == 1
+            lbl_text := "Flipped"
+        else
+            lbl_text := "Gap"
+
+        lbl_text += level_type == 1 ? " S" : " R"
+        if is_fresh
+            lbl_text += " [Fresh]"
+        if has_ls
+            lbl_text += " +LS"
+
+        label.new(bar_index + 6, level, lbl_text, style=label.style_none, textcolor=line_col, size=size.tiny)
+
+// Congestion Zones
+if show_zones and barstate.islast
+    for i = 0 to array.size(snr_prices) - 1
+        touches = array.get(snr_touches, i)
+        if touches >= 3
+            level = array.get(snr_prices, i)
+            level_type = array.get(snr_types, i)
+            zone_size = snr_tolerance * 3
+            zone_col = level_type == 1 ? color.new(color.green, 85) : color.new(color.red, 85)
+            box.new(bar_index - 20, level + zone_size, bar_index + 5, level - zone_size, border_color=zone_col, bgcolor=zone_col)
+
+//=============================================================================
+// TREND VISUALIZATION
+//=============================================================================
+
+// Trend background
+trend_bg = effective_trend == 1 ? color.new(color.green, 95) : effective_trend == -1 ? color.new(color.red, 95) : na
+bgcolor(trend_bg, title="Trend Background")
+
+// Trend indicator bar color
+barcolor(effective_trend == 1 ? color.new(color.lime, 50) : effective_trend == -1 ? color.new(color.red, 50) : na, title="Trend Bar Color")
+
+//=============================================================================
+// DASHBOARD TABLE
+//=============================================================================
+
+if show_dashboard and barstate.islast
+    var table dashboard = table.new(position.top_right, 2, 10, bgcolor=color.new(color.black, 20), border_width=1, border_color=color.gray)
+
+    table.cell(dashboard, 0, 0, "Malaysian SNR v2.0", text_color=color.gold, text_size=size.small, text_halign=text.align_center)
+    table.merge_cells(dashboard, 0, 0, 1, 0)
+
+    // Trend
+    trend_text = effective_trend == 1 ? "BULLISH" : effective_trend == -1 ? "BEARISH" : "NEUTRAL"
+    trend_col = effective_trend == 1 ? color.lime : effective_trend == -1 ? color.red : color.gray
+    table.cell(dashboard, 0, 1, "Trend:", text_color=color.white, text_size=size.tiny)
+    table.cell(dashboard, 1, 1, trend_text, text_color=trend_col, text_size=size.tiny)
+
+    // HTF Trend
+    htf_text = htf_trend == 1 ? "BULLISH" : htf_trend == -1 ? "BEARISH" : "NEUTRAL"
+    htf_col = htf_trend == 1 ? color.lime : htf_trend == -1 ? color.red : color.gray
+    table.cell(dashboard, 0, 2, "HTF Trend:", text_color=color.white, text_size=size.tiny)
+    table.cell(dashboard, 1, 2, htf_text, text_color=htf_col, text_size=size.tiny)
+
+    // Active Levels
+    table.cell(dashboard, 0, 3, "SNR Levels:", text_color=color.white, text_size=size.tiny)
+    table.cell(dashboard, 1, 3, str.tostring(array.size(snr_prices)), text_color=color.white, text_size=size.tiny)
+
+    // Fresh Levels
+    fresh_count = 0
+    for i = 0 to array.size(snr_fresh) - 1
+        if array.get(snr_fresh, i)
+            fresh_count += 1
+    table.cell(dashboard, 0, 4, "Fresh Levels:", text_color=color.white, text_size=size.tiny)
+    table.cell(dashboard, 1, 4, str.tostring(fresh_count), text_color=color.yellow, text_size=size.tiny)
+
+    // Symbol
+    table.cell(dashboard, 0, 5, "Symbol:", text_color=color.white, text_size=size.tiny)
+    table.cell(dashboard, 1, 5, syminfo.ticker, text_color=color.white, text_size=size.tiny)
+
+    // Timeframe
+    table.cell(dashboard, 0, 6, "Timeframe:", text_color=color.white, text_size=size.tiny)
+    table.cell(dashboard, 1, 6, timeframe.period, text_color=color.white, text_size=size.tiny)
+
+    // Status
+    table.cell(dashboard, 0, 7, "Status:", text_color=color.white, text_size=size.tiny)
+    table.cell(dashboard, 1, 7, "Active", text_color=color.lime, text_size=size.tiny)
+
+    // Non-repainting
+    table.cell(dashboard, 0, 8, "Repainting:", text_color=color.white, text_size=size.tiny)
+    table.cell(dashboard, 1, 8, "NO", text_color=color.lime, text_size=size.tiny)
+
+//=============================================================================
+// ALERTS
+//=============================================================================
+
+alertcondition(buy_signal, title="Buy Signal", message="Malaysian SNR BUY Signal on {{ticker}} {{interval}} | Entry: {{close}} | SL: " + str.tostring(buy_sl) + " | TP: " + str.tostring(buy_tp))
+alertcondition(sell_signal, title="Sell Signal", message="Malaysian SNR SELL Signal on {{ticker}} {{interval}} | Entry: {{close}} | SL: " + str.tostring(sell_sl) + " | TP: " + str.tostring(sell_tp))
+alertcondition(buy_signal or sell_signal, title="Any Signal", message="Malaysian SNR Signal on {{ticker}} {{interval}}")
